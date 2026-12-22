@@ -13,6 +13,10 @@ import scipy.io.wavfile as wav
 from concurrent.futures import ThreadPoolExecutor
 from speech.speech_to_text import transcribe_audio
 from intelligence.llm import generate_question
+from audio.engine_events import (
+    ERROR, SESSION_STATE, SPEAKER_SELECTION, SUGGESTION, TURN,
+    SessionEvents, emit
+)
 
 
 # ============================================================
@@ -53,15 +57,6 @@ FILLER_PHRASES = {
     "yeah", "yes", "no", "hmm", "uh",
     "um", "right", "got it"
 }
-
-
-# ============================================================
-# SHARED QUEUES
-# ============================================================
-
-audio_queue = queue.Queue()
-
-suggestion_queue = queue.Queue(maxsize=1)
 
 
 # ============================================================
@@ -120,7 +115,7 @@ def save_session_audio(audio):
     )
 
 
-def capture_audio(audio_queue, stop_event, threshold):
+def capture_audio(audio_queue, stop_event, threshold, on_event=None):
 
     silence_limit = int(
         SILENCE_DURATION * SAMPLE_RATE / BLOCK_SIZE
@@ -139,6 +134,7 @@ def capture_audio(audio_queue, stop_event, threshold):
 
             print("\nMicrophone capture started.")
             print("NARADA is continuously listening.")
+            emit(on_event, SESSION_STATE, state="listening")
 
             while not stop_event.is_set():
 
@@ -206,6 +202,9 @@ def capture_audio(audio_queue, stop_event, threshold):
     except Exception as error:
 
         print("\nMicrophone error:", error)
+
+        emit(on_event, ERROR, source="microphone",
+             message=str(error), fatal=True)
 
         stop_event.set()
 
@@ -317,6 +316,10 @@ def identify_latest_speaker(result, start, end):
 
 
 
+# Speaker identification is EXPERIMENTAL: treat USER/OTHER labels as
+# best-effort. Events carry this flag so a UI can say so.
+SPEAKER_ID_EXPERIMENTAL = True
+
 USER_THRESHOLD = 0.70
 OTHER_THRESHOLD = 0.70
 MIN_MARGIN = 0.15
@@ -404,7 +407,13 @@ def classify_speaker(embedding, identity_state):
     return best_role, scores
 
 
-def enroll_speaker_profiles(result, identity_state):
+def enroll_speaker_profiles(
+    result,
+    identity_state,
+    select_speaker=None,
+    stop_event=None,
+    on_event=None
+):
 
     embeddings = result.get("speaker_embeddings", {})
 
@@ -461,7 +470,23 @@ def enroll_speaker_profiles(result, identity_state):
 
     speakers = list(eligible.keys())
 
-    user_speaker = map_user_speaker(speakers)
+    emit(on_event, SPEAKER_SELECTION, status="required",
+         speakers=list(speakers), selected=None,
+         experimental=SPEAKER_ID_EXPERIMENTAL)
+
+    selector = select_speaker or map_user_speaker
+    user_speaker = selector(list(speakers), stop_event)
+
+    if user_speaker not in speakers:
+        print("[IDENTITY] No valid speaker selected. Enrollment skipped.")
+        emit(on_event, SPEAKER_SELECTION, status="skipped",
+             speakers=list(speakers), selected=None,
+             experimental=SPEAKER_ID_EXPERIMENTAL)
+        return identity_state
+
+    emit(on_event, SPEAKER_SELECTION, status="resolved",
+         speakers=list(speakers), selected=user_speaker,
+         experimental=SPEAKER_ID_EXPERIMENTAL)
 
     other_speaker = next(
         speaker for speaker in speakers
@@ -486,7 +511,8 @@ def enroll_speaker_profiles(result, identity_state):
 # SPEAKER MAPPING
 # ============================================================
 
-def map_user_speaker(speakers):
+def map_user_speaker(speakers, stop_event=None):
+    """Default (command-line) speaker selector. Blocks on input()."""
 
     print("\nNARADA detected multiple speakers.")
     print("\nSpeaker list:")
@@ -518,10 +544,11 @@ def map_user_speaker(speakers):
 # SUGGESTION QUEUE
 # ============================================================
 
-def queue_suggestion(conversation):
+def queue_suggestion(suggestion_queue, conversation, turn_id=None):
 
     request = {
         "conversation": conversation,
+        "turn_id": turn_id,
         "created_at": time.time()
     }
 
@@ -548,7 +575,7 @@ def queue_suggestion(conversation):
             pass
 
 
-def suggestion_worker(stop_event):
+def suggestion_worker(suggestion_queue, stop_event, on_event=None):
 
     last_suggestion = None
 
@@ -584,7 +611,8 @@ def suggestion_worker(stop_event):
                 user_speaker="USER"
             )
 
-            if not suggestion:
+            # Drop results that arrive after a stop request.
+            if not suggestion or stop_event.is_set():
                 continue
 
             suggestion = suggestion.strip()
@@ -604,12 +632,18 @@ def suggestion_worker(stop_event):
             print(suggestion)
             print("============================================")
 
+            emit(on_event, SUGGESTION,
+                 turn_id=request["turn_id"], text=suggestion)
+
         except Exception as error:
 
             print(
                 "\nSuggestion worker error:",
                 error
             )
+
+            emit(on_event, ERROR, source="suggestion",
+                 message=str(error), fatal=False)
 
         finally:
 
@@ -621,12 +655,109 @@ def suggestion_worker(stop_event):
 # ============================================================
 
 
+def identify_turn(
+    result,
+    turn_start,
+    turn_end,
+    identity_state,
+    select_speaker,
+    stop_event,
+    on_event
+):
+    """Return (local speaker label, role, identity_state)."""
+
+    # --------------------------------------------------------
+    # 4. Inspect diarization output.
+    # --------------------------------------------------------
+
+    print("\n========== DIARIZATION DEBUG ==========")
+
+    print("Speakers detected:", result.get("speakers", []))
+
+    embeddings = result.get("speaker_embeddings", {})
+
+    print("Embedding speakers:", list(embeddings.keys()))
+
+    for speaker, embedding in embeddings.items():
+
+        print(
+            f"{speaker}: "
+            f"dimension={len(embedding)}, "
+            f"valid={np.all(np.isfinite(embedding))}"
+        )
+
+    print("Total segments:", len(result.get("segments", [])))
+
+    print("=======================================\n")
+
+    # --------------------------------------------------------
+    # 5. Identify speaker responsible for latest turn.
+    # --------------------------------------------------------
+
+    latest_speaker = identify_latest_speaker(
+        result,
+        turn_start,
+        turn_end
+    )
+
+    if latest_speaker is None:
+
+        print("[DIARIZATION] Could not identify speaker.")
+
+        return None, "UNKNOWN", identity_state
+
+    print("Detected local speaker:", latest_speaker)
+
+    # --------------------------------------------------------
+    # 6. Enroll initial persistent speaker profiles.
+    # --------------------------------------------------------
+
+    if (
+        identity_state["user_profile"] is None
+        or identity_state["other_profile"] is None
+    ):
+
+        identity_state = enroll_speaker_profiles(
+            result,
+            identity_state,
+            select_speaker,
+            stop_event,
+            on_event
+        )
+
+    # --------------------------------------------------------
+    # 7. Classify using persistent embeddings.
+    # --------------------------------------------------------
+
+    latest_embedding = embeddings.get(latest_speaker)
+
+    if latest_embedding is None:
+
+        print("[IDENTITY] Embedding unavailable.")
+
+        role = "UNKNOWN"
+
+    else:
+
+        role, scores = classify_speaker(
+            latest_embedding,
+            identity_state
+        )
+
+    return latest_speaker, role, identity_state
+
+
 def process_conversation_turn(
     audio,
     worker,
     session_audio,
     history,
-    identity_state
+    identity_state,
+    suggestion_queue,
+    select_speaker=None,
+    stop_event=None,
+    on_event=None,
+    turn_id=None
 ):
 
     turn_processing_start = time.perf_counter()
@@ -702,6 +833,8 @@ def process_conversation_turn(
     except Exception as error:
 
         print("[TRANSCRIPTION ERROR]", error)
+        emit(on_event, ERROR, source="transcription",
+             message=str(error), fatal=False)
         transcription = None
 
     print("\nTRANSCRIPTION:", transcription)
@@ -712,8 +845,9 @@ def process_conversation_turn(
     except Exception as error:
 
         print("[DIARIZATION ERROR]", error)
-
-        return session_audio, identity_state
+        emit(on_event, ERROR, source="diarization",
+             message=str(error), fatal=False)
+        result = None
 
     if not transcription:
 
@@ -721,80 +855,28 @@ def process_conversation_turn(
 
         return session_audio, identity_state
 
-    # --------------------------------------------------------
-    # 4. Inspect diarization output.
-    # --------------------------------------------------------
+    # A transcript is kept even when the speaker cannot be determined.
+    latest_speaker = None
+    role = "UNKNOWN"
 
-    print("\n========== DIARIZATION DEBUG ==========")
+    if result is not None:
 
-    print("Speakers detected:", result.get("speakers", []))
+        try:
+            latest_speaker, role, identity_state = identify_turn(
+                result,
+                turn_start,
+                turn_end,
+                identity_state,
+                select_speaker,
+                stop_event,
+                on_event
+            )
 
-    embeddings = result.get("speaker_embeddings", {})
+        except Exception as error:
 
-    print("Embedding speakers:", list(embeddings.keys()))
-
-    for speaker, embedding in embeddings.items():
-
-        print(
-            f"{speaker}: "
-            f"dimension={len(embedding)}, "
-            f"valid={np.all(np.isfinite(embedding))}"
-        )
-
-    print("Total segments:", len(result.get("segments", [])))
-
-    print("=======================================\n")
-
-    # --------------------------------------------------------
-    # 5. Identify speaker responsible for latest turn.
-    # --------------------------------------------------------
-
-    latest_speaker = identify_latest_speaker(
-        result,
-        turn_start,
-        turn_end
-    )
-
-    if latest_speaker is None:
-
-        print("[DIARIZATION] Could not identify speaker.")
-
-        return session_audio, identity_state
-
-    print("Detected local speaker:", latest_speaker)
-
-    # --------------------------------------------------------
-    # 6. Enroll initial persistent speaker profiles.
-    # --------------------------------------------------------
-
-    if (
-        identity_state["user_profile"] is None
-        or identity_state["other_profile"] is None
-    ):
-
-        identity_state = enroll_speaker_profiles(
-            result,
-            identity_state
-        )
-
-    # --------------------------------------------------------
-    # 7. Classify using persistent embeddings.
-    # --------------------------------------------------------
-
-    latest_embedding = embeddings.get(latest_speaker)
-
-    if latest_embedding is None:
-
-        print("[IDENTITY] Embedding unavailable.")
-
-        role = "UNKNOWN"
-
-    else:
-
-        role, scores = classify_speaker(
-            latest_embedding,
-            identity_state
-        )
+            print("[IDENTITY ERROR]", error)
+            emit(on_event, ERROR, source="identification",
+                 message=str(error), fatal=False)
 
     print("Conversation role:", role)
 
@@ -812,6 +894,10 @@ def process_conversation_turn(
 
         del history[:-MAX_HISTORY_MESSAGES]
 
+    emit(on_event, TURN, turn_id=turn_id, role=role,
+         speaker=latest_speaker, text=transcription,
+         experimental=SPEAKER_ID_EXPERIMENTAL)
+
     # --------------------------------------------------------
     # 9. Generate contextual suggestion asynchronously.
     # --------------------------------------------------------
@@ -820,7 +906,7 @@ def process_conversation_turn(
 
         conversation = build_conversation(history)
 
-        queue_suggestion(conversation)
+        queue_suggestion(suggestion_queue, conversation, turn_id)
 
         print(
             "[INTELLIGENCE] Suggestion request queued. "
@@ -839,16 +925,7 @@ def process_conversation_turn(
 # MAIN APPLICATION
 # ============================================================
 
-def listen_continuously():
-
-    print("\n========== NARADA LIVE CONVERSATION ==========")
-
-    print("\nInitialising speech recognition...")
-    print("Initialising speaker recognition...")
-
-    worker = start_diarization_worker()
-
-    print("\nCalibrating microphone. Stay quiet.")
+def calibrate_threshold(stop_event):
 
     with sd.InputStream(
         samplerate=SAMPLE_RATE,
@@ -860,6 +937,9 @@ def listen_continuously():
         noise_levels = []
 
         for _ in range(16):
+
+            if stop_event.is_set():
+                return None
 
             frame, overflowed = stream.read(BLOCK_SIZE)
 
@@ -886,47 +966,139 @@ def listen_continuously():
         round(threshold, 2)
     )
 
-    stop_event = threading.Event()
+    return threshold
 
-    capture_thread = threading.Thread(
 
-        target=capture_audio,
+def stop_worker(worker):
 
-        args=(
-            audio_queue,
-            stop_event,
-            threshold
-        ),
+    try:
+        worker.terminate()
+        worker.wait(timeout=5)
 
-        daemon=True
-    )
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        worker.wait(timeout=5)
 
-    intelligence_thread = threading.Thread(
+    except Exception as error:
+        print("Could not stop diarization worker:", error)
 
-        target=suggestion_worker,
 
-        args=(stop_event,),
+# Sessions share the audio files, so only one may run per process.
+_session_lock = threading.Lock()
 
-        daemon=True
-    )
+# Latest capture thread. If it outlives its session (for example, stuck in a
+# microphone read), no new session may start until it has exited.
+_capture_thread = None
 
-    capture_thread.start()
-    intelligence_thread.start()
 
-    session_audio = np.array([], dtype=np.int16)
+def listen_continuously(
+    stop_event=None,
+    on_event=None,
+    select_speaker=None
+):
+    """Run one listening session until stopped.
 
-    history = []
+    stop_event: threading.Event; set it from any thread to stop. Use a new
+        one for each session. The turn being processed finishes first.
+    on_event: callable(dict); see audio.engine_events.
+    select_speaker: callable(speakers, stop_event) -> label or None.
+        Defaults to the command-line prompt. It runs on the processing
+        thread, and should return None once stop_event is set.
 
-    identity_state = {
-    "user_profile": None,
-    "other_profile": None,
-    "user_samples": 0,
-    "other_samples": 0
-    }
+    Raises RuntimeError if a session is already running in this process, or
+    if an earlier session's capture thread has not exited yet.
+    "stopped" is the last event of a session, and is delivered before another
+    session can start.
+    """
 
+    if not _session_lock.acquire(blocking=False):
+        raise RuntimeError("A NARADA session is already running.")
+
+    try:
+        if _capture_thread is not None and _capture_thread.is_alive():
+            raise RuntimeError(
+                "The previous session's microphone capture is still running."
+            )
+
+        events = SessionEvents(on_event)
+
+        try:
+            _run_session(stop_event, events, select_speaker)
+
+        finally:
+            emit(events, SESSION_STATE, state="stopped")
+
+    finally:
+        _session_lock.release()
+
+
+def _run_session(stop_event, on_event, select_speaker):
+
+    global _capture_thread
+
+    if stop_event is None:
+        stop_event = threading.Event()
+
+    print("\n========== NARADA LIVE CONVERSATION ==========")
+
+    worker = None
+    threads = []
     turn_count = 0
 
     try:
+
+        emit(on_event, SESSION_STATE, state="starting")
+
+        if stop_event.is_set():
+            return
+
+        print("\nInitialising speech recognition...")
+        print("Initialising speaker recognition...")
+
+        worker = start_diarization_worker()
+
+        if stop_event.is_set():
+            return
+
+        print("\nCalibrating microphone. Stay quiet.")
+        emit(on_event, SESSION_STATE, state="calibrating")
+
+        threshold = calibrate_threshold(stop_event)
+
+        if threshold is None:
+            return
+
+        audio_queue = queue.Queue()
+        suggestion_queue = queue.Queue(maxsize=1)
+
+        threads = [
+            threading.Thread(
+                target=capture_audio,
+                args=(audio_queue, stop_event, threshold, on_event),
+                daemon=True
+            ),
+            threading.Thread(
+                target=suggestion_worker,
+                args=(suggestion_queue, stop_event, on_event),
+                daemon=True
+            )
+        ]
+
+        _capture_thread = threads[0]
+
+        for thread in threads:
+            thread.start()
+
+        session_audio = np.array([], dtype=np.int16)
+
+        history = []
+
+        identity_state = {
+            "user_profile": None,
+            "other_profile": None,
+            "user_samples": 0,
+            "other_samples": 0
+        }
 
         while not stop_event.is_set():
 
@@ -945,7 +1117,18 @@ def listen_continuously():
 
             try:
 
-                session_audio, identity_state = process_conversation_turn(audio,worker,session_audio,history,identity_state)
+                session_audio, identity_state = process_conversation_turn(
+                    audio,
+                    worker,
+                    session_audio,
+                    history,
+                    identity_state,
+                    suggestion_queue,
+                    select_speaker=select_speaker,
+                    stop_event=stop_event,
+                    on_event=on_event,
+                    turn_id=turn_count
+                )
 
             except Exception as error:
 
@@ -958,21 +1141,41 @@ def listen_continuously():
                     "Continuing with the next audio turn."
                 )
 
+                emit(on_event, ERROR, source="processing",
+                     message=str(error), fatal=False)
+
     except KeyboardInterrupt:
 
         print("\nStopping NARADA...")
+
+    except Exception as error:
+
+        emit(on_event, ERROR, source="session",
+             message=str(error), fatal=True)
+
+        raise
 
     finally:
 
         stop_event.set()
 
-        try:
+        emit(on_event, SESSION_STATE, state="stopping")
 
-            worker.terminate()
-            worker.wait(timeout=5)
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=2)
 
-        except Exception:
-            pass
+        if threads and threads[0].is_alive():
+            message = (
+                "Microphone capture did not stop. New sessions are blocked "
+                "until it exits."
+            )
+            print(message)
+            emit(on_event, ERROR, source="microphone",
+                 message=message, fatal=True)
+
+        if worker is not None:
+            stop_worker(worker)
 
         print("\nNARADA session ended.")
 
