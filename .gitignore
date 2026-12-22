@@ -1,0 +1,39 @@
+
+# Python environments
+.venv/
+.venv-*/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Audio recordings and temporary files
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+
+# Runtime data
+audio/live_sessions/
+audio/temp_turns/
+
+# Frontend dependencies
+node_modules/
+dist/
+
+# Editor and operating system
+.vscode/
+.DS_Store
+Thumbs.db
+# Private voice identity data
+*.npy
+experiments/diarization/speaker_segments.json
